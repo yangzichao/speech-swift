@@ -488,8 +488,17 @@ public class ParakeetASRModel {
         //     `Parakeet-TDT-v3-CoreML-INT8-30s`, `-iOS-5s`, and the
         //     multi-encoder `Parakeet-TDT-v3-CoreML-INT8` repos fix
         //     that, so macOS now also tries ANE first.
+        //   Quilin: the plain `encoder.mlmodelc` (no `encoderVariant`) in
+        //     `Parakeet-TDT-v3-CoreML-INT8` is still the iOS17-target
+        //     EnumeratedShapes build from #313. Its ANE crash is a SIGSEGV,
+        //     not a thrown error, so the GPU fallback cannot catch it. Keep
+        //     macOS on `.cpuAndGPU` for that encoder, as before.
         #if targetEnvironment(simulator)
         let computeUnitsToTry: [MLComputeUnits] = [.cpuOnly]
+        #elseif os(macOS)
+        let computeUnitsToTry: [MLComputeUnits] = encoderVariant == nil
+            ? [.cpuAndGPU]
+            : [.cpuAndNeuralEngine, .cpuAndGPU]
         #else
         let computeUnitsToTry: [MLComputeUnits] = [.cpuAndNeuralEngine, .cpuAndGPU]
         #endif
