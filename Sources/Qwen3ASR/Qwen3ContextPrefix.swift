@@ -13,9 +13,20 @@ import MLX
 /// prefix text reuses nearly all of it. An unrelated context, or a prefix built
 /// by another model, saves nothing and is still decoded correctly.
 ///
+/// A match shorter than ``minimumPartLength`` tokens is not reused, because
+/// splitting the prompt there would change the logits slightly.
+///
 /// The state is never written to, so one prefix can serve any number of calls.
 /// It stays in memory for as long as the caller holds it; see ``byteCount``.
 public struct Qwen3ContextPrefix: @unchecked Sendable {
+    /// Fewest tokens on either side of the split between kept and computed state.
+    ///
+    /// MLX multiplies short inputs by quantized weights with a different kernel,
+    /// whose rounding differs. The length where it switches depends on the GPU
+    /// and is at most 32 (`get_qmv_batch_limit` in MLX's Metal backend). With
+    /// both parts at least this long, they use the same kernel as one pass.
+    static let minimumPartLength = 32
+
     let tokenIds: [Int32]
     let layerCaches: [(MLXArray, MLXArray)]
     private weak var decoder: QuantizedTextModel?
@@ -31,19 +42,23 @@ public struct Qwen3ContextPrefix: @unchecked Sendable {
         layerCaches.reduce(0) { $0 + $1.0.nbytes + $1.1.nbytes }
     }
 
-    /// The kept state cut to the tokens `promptTokenIds` starts with, or `nil`
+    /// The kept state cut to the tokens `textBeforeAudio` starts with, or `nil`
     /// when nothing can be reused.
+    ///
+    /// `promptTokenCount` is the length of the whole prompt, audio included.
     func reusableState(
-        for promptTokenIds: ArraySlice<Int32>, decoder: QuantizedTextModel
+        for textBeforeAudio: ArraySlice<Int32>, promptTokenCount: Int, decoder: QuantizedTextModel
     ) -> (tokenCount: Int, layerCaches: [(MLXArray, MLXArray)])? {
         guard self.decoder === decoder else { return nil }
-        let shared = Self.sharedTokenCount(tokenIds[...], promptTokenIds)
-        guard shared > 0 else { return nil }
-        guard shared < tokenIds.count else { return (shared, layerCaches) }
+        let reused = min(
+            Self.sharedTokenCount(tokenIds[...], textBeforeAudio),
+            promptTokenCount - Self.minimumPartLength)
+        guard reused >= Self.minimumPartLength else { return nil }
+        guard reused < tokenIds.count else { return (reused, layerCaches) }
         return (
-            shared,
+            reused,
             layerCaches.map { keys, values in
-                (keys[0..., 0..., 0..<shared, 0...], values[0..., 0..., 0..<shared, 0...])
+                (keys[0..., 0..., 0..<reused, 0...], values[0..., 0..., 0..<reused, 0...])
             }
         )
     }
@@ -58,16 +73,18 @@ public extension Qwen3ASRModel {
     /// ``Qwen3DecodingOptions/contextPrefix``.
     ///
     /// Pass the part of the context that stays the same between calls. Returns
-    /// `nil` when `context` is empty or the model is not loaded.
+    /// `nil` when `context` is too short to be reused (fewer than about 30
+    /// tokens) or the model is not loaded.
     func makeContextPrefix(_ context: String) -> Qwen3ContextPrefix? {
         guard isLoaded, !context.isEmpty, let textDecoder, let tokenizer else { return nil }
+        let tokenIds = Self.buildPromptTokenIds(
+            language: nil, context: context, tokenizer: tokenizer
+        ).prefix
+        guard tokenIds.count >= Qwen3ContextPrefix.minimumPartLength else { return nil }
         defer {
             StreamOrDevice.default.stream.synchronize()
             Memory.clearCache()
         }
-        let tokenIds = Self.buildPromptTokenIds(
-            language: nil, context: context, tokenizer: tokenizer
-        ).prefix
         let (_, layerCaches) = textDecoder(inputIds: MLXArray(tokenIds).expandedDimensions(axis: 0))
         eval(layerCaches.flatMap { [$0.0, $0.1] })
         return Qwen3ContextPrefix(tokenIds: tokenIds, layerCaches: layerCaches, decoder: textDecoder)
