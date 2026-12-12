@@ -54,7 +54,7 @@ final class Qwen3ContextPrefixTests: XCTestCase {
 
     func testPrefixDoesNotKeepTheDecoderAlive() {
         var decoder: QuantizedTextModel? = makeDecoder()
-        weak let released = decoder
+        weak var released = decoder
         let prefix = makePrefix([1], decoder: decoder!)
         decoder = nil
         XCTAssertNil(released)
