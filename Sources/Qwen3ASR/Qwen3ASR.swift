@@ -516,16 +516,17 @@ public class Qwen3ASRModel {
 
         inputEmbeds = concatenated([beforeAudio, audioEmbedsTyped, afterAudio], axis: 1)
 
-        // Initialize KV cache, starting after any context the caller already computed
+        // Initialize KV cache
         var cache: [(MLXArray, MLXArray)]? = nil
         if let reused = decodingOptions.contextPrefix?.reusableState(
-            for: inputIds[..<audioStartIndex], promptTokenCount: inputEmbeds.dim(1), decoder: textDecoder)
+            textBeforeAudio: inputIds[..<audioStartIndex], tokenCountWithAudio: inputEmbeds.dim(1),
+            decoder: textDecoder)
         {
             cache = reused.layerCaches
             inputEmbeds = inputEmbeds[0..., reused.tokenCount..., 0...]
         }
 
-        // First pass: process the input embeddings that are not cached yet
+        // First pass: process the full input embeddings
         try checkCancellation()
         let (hiddenStates, newCache) = textDecoder(inputsEmbeds: inputEmbeds, cache: cache)
         cache = newCache

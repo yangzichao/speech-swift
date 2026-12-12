@@ -2,8 +2,6 @@ import MLX
 import XCTest
 @testable import Qwen3ASR
 
-/// Token matching behind ``Qwen3ContextPrefix`` and the conditions under which
-/// a prefix is ignored. No model download, no GPU evaluation.
 final class Qwen3ContextPrefixTests: XCTestCase {
     private func shared(_ first: [Int32], _ second: [Int32]) -> Int {
         Qwen3ContextPrefix.sharedTokenCount(first[...], second[...])
@@ -36,15 +34,16 @@ final class Qwen3ContextPrefixTests: XCTestCase {
         let prefix = makePrefix(tokenIds, decoder: decoder)
 
         let whole = try XCTUnwrap(
-            prefix.reusableState(for: tokenIds[...], promptTokenCount: 200, decoder: decoder))
+            prefix.reusableState(textBeforeAudio: tokenIds[...], tokenCountWithAudio: 200, decoder: decoder))
         XCTAssertEqual(whole.tokenCount, 50)
         XCTAssertEqual(whole.layerCaches[0].0.shape, [1, 2, 50, 4])
 
-        let extended = try XCTUnwrap(
-            prefix.reusableState(for: tokenIds[..<40] + [90, 91], promptTokenCount: 200, decoder: decoder))
-        XCTAssertEqual(extended.tokenCount, 40)
-        XCTAssertEqual(extended.layerCaches[0].0.shape, [1, 2, 40, 4])
-        XCTAssertEqual(extended.layerCaches[0].1.shape, [1, 2, 40, 4])
+        let partial = try XCTUnwrap(
+            prefix.reusableState(
+                textBeforeAudio: tokenIds[..<40] + [90, 91], tokenCountWithAudio: 200, decoder: decoder))
+        XCTAssertEqual(partial.tokenCount, 40)
+        XCTAssertEqual(partial.layerCaches[0].0.shape, [1, 2, 40, 4])
+        XCTAssertEqual(partial.layerCaches[0].1.shape, [1, 2, 40, 4])
     }
 
     func testPrefixIsIgnoredWhenNothingMatchesOrTheModelDiffers() {
@@ -52,27 +51,31 @@ final class Qwen3ContextPrefixTests: XCTestCase {
         let tokenIds = [Int32](0..<50)
         let prefix = makePrefix(tokenIds, decoder: decoder)
 
-        XCTAssertNil(prefix.reusableState(for: [90, 1, 2], promptTokenCount: 200, decoder: decoder))
         XCTAssertNil(
-            prefix.reusableState(for: tokenIds[...], promptTokenCount: 200, decoder: makeDecoder()))
+            prefix.reusableState(textBeforeAudio: [90, 1, 2], tokenCountWithAudio: 200, decoder: decoder))
+        XCTAssertNil(
+            prefix.reusableState(
+                textBeforeAudio: tokenIds[...], tokenCountWithAudio: 200, decoder: makeDecoder()))
     }
 
-    func testBothPartsOfTheSplitKeepTheMinimumLength() {
+    private func reusedTokenCount(matchingTokens: Int, tokenCountWithAudio: Int) -> Int? {
         let decoder = makeDecoder()
         let tokenIds = [Int32](0..<50)
-        let prefix = makePrefix(tokenIds, decoder: decoder)
-        func reused(shared: Int, promptTokenCount: Int) -> Int? {
-            prefix.reusableState(
-                for: tokenIds[..<shared] + [90], promptTokenCount: promptTokenCount, decoder: decoder
-            )?.tokenCount
-        }
+        return makePrefix(tokenIds, decoder: decoder).reusableState(
+            textBeforeAudio: tokenIds[..<matchingTokens] + [90], tokenCountWithAudio: tokenCountWithAudio,
+            decoder: decoder
+        )?.tokenCount
+    }
 
-        XCTAssertNil(reused(shared: 31, promptTokenCount: 200))
-        XCTAssertEqual(reused(shared: 32, promptTokenCount: 200), 32)
-        // Short audio: reuse less, so that 32 tokens are left to compute.
-        XCTAssertEqual(reused(shared: 50, promptTokenCount: 82), 50)
-        XCTAssertEqual(reused(shared: 50, promptTokenCount: 70), 38)
-        XCTAssertNil(reused(shared: 50, promptTokenCount: 63))
+    func testPrefixIsIgnoredWhenTooFewTokensMatch() {
+        XCTAssertNil(reusedTokenCount(matchingTokens: 32, tokenCountWithAudio: 200))
+        XCTAssertEqual(reusedTokenCount(matchingTokens: 33, tokenCountWithAudio: 200), 33)
+    }
+
+    func testShortAudioReusesFewerTokensToKeepEnoughToCompute() {
+        XCTAssertEqual(reusedTokenCount(matchingTokens: 50, tokenCountWithAudio: 83), 50)
+        XCTAssertEqual(reusedTokenCount(matchingTokens: 50, tokenCountWithAudio: 70), 37)
+        XCTAssertNil(reusedTokenCount(matchingTokens: 50, tokenCountWithAudio: 65))
     }
 
     func testPrefixDoesNotKeepTheDecoderAlive() {

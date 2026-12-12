@@ -98,13 +98,12 @@ let text = model.transcribe(
 shares with the prefix and computes the rest, so put the part that changes last.
 A prefix that does not match, or that another model built, is ignored.
 
-Reuse needs at least 32 matching tokens, counting the few markers before the
-context. MLX rounds differently on shorter inputs, so splitting the prompt earlier
-could change a token when two candidates are nearly tied. For a context too short
-to reuse, `makeContextPrefix` returns `nil`; pass that on as it is.
+Very short contexts are not reused, because MLX rounds differently on inputs under
+33 tokens and that can change the transcript. `makeContextPrefix` returns `nil` for
+them, which is safe to pass on.
 
-The prefix keeps decoder keys and values in memory until the caller releases it;
-`byteCount` reports how much. The batched greedy decoder does not use it.
+The prefix stays in memory until the caller releases it; `byteCount` reports how
+much. The batched greedy decoder does not use it.
 
 ## Batched Chunk Decode
 
