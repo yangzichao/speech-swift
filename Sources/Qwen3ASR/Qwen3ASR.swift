@@ -26,8 +26,8 @@ public struct Qwen3DecodingOptions: Sendable {
     public var context: String?
 
     /// Saved decoder state for the start of `context`, from
-    /// `Qwen3ASRModel.makeContextPrefix(_:)`. Only saves time: `context` must
-    /// still hold the full text. The batched greedy decoder ignores it.
+    /// `Qwen3ASRModel.makeContextPrefix(_:)`. `context` must still hold the
+    /// full text. The batched greedy decoder ignores this.
     public var contextPrefix: Qwen3ContextPrefix?
 
     /// HuggingFace-style repetition penalty. Divides the logits of tokens
@@ -519,7 +519,7 @@ public class Qwen3ASRModel {
         // Initialize KV cache, starting after any context the caller already computed
         var cache: [(MLXArray, MLXArray)]? = nil
         if let reused = decodingOptions.contextPrefix?.reusableState(
-            for: inputIds[..<audioStartIndex], decoder: textDecoder)
+            for: inputIds[..<audioStartIndex], promptTokenCount: inputEmbeds.dim(1), decoder: textDecoder)
         {
             cache = reused.layerCaches
             inputEmbeds = inputEmbeds[0..., reused.tokenCount..., 0...]

@@ -32,24 +32,47 @@ final class Qwen3ContextPrefixTests: XCTestCase {
 
     func testReusableStateIsCutToTheSharedTokens() throws {
         let decoder = makeDecoder()
-        let prefix = makePrefix([1, 2, 3, 4], decoder: decoder)
+        let tokenIds = [Int32](0..<50)
+        let prefix = makePrefix(tokenIds, decoder: decoder)
 
-        let whole = try XCTUnwrap(prefix.reusableState(for: [1, 2, 3, 4], decoder: decoder))
-        XCTAssertEqual(whole.tokenCount, 4)
-        XCTAssertEqual(whole.layerCaches[0].0.shape, [1, 2, 4, 4])
+        let whole = try XCTUnwrap(
+            prefix.reusableState(for: tokenIds[...], promptTokenCount: 200, decoder: decoder))
+        XCTAssertEqual(whole.tokenCount, 50)
+        XCTAssertEqual(whole.layerCaches[0].0.shape, [1, 2, 50, 4])
 
-        let extended = try XCTUnwrap(prefix.reusableState(for: [1, 2, 3, 7, 8, 9], decoder: decoder))
-        XCTAssertEqual(extended.tokenCount, 3)
-        XCTAssertEqual(extended.layerCaches[0].0.shape, [1, 2, 3, 4])
-        XCTAssertEqual(extended.layerCaches[0].1.shape, [1, 2, 3, 4])
+        let extended = try XCTUnwrap(
+            prefix.reusableState(for: tokenIds[..<40] + [90, 91], promptTokenCount: 200, decoder: decoder))
+        XCTAssertEqual(extended.tokenCount, 40)
+        XCTAssertEqual(extended.layerCaches[0].0.shape, [1, 2, 40, 4])
+        XCTAssertEqual(extended.layerCaches[0].1.shape, [1, 2, 40, 4])
     }
 
     func testPrefixIsIgnoredWhenNothingMatchesOrTheModelDiffers() {
         let decoder = makeDecoder()
-        let prefix = makePrefix([1, 2, 3], decoder: decoder)
+        let tokenIds = [Int32](0..<50)
+        let prefix = makePrefix(tokenIds, decoder: decoder)
 
-        XCTAssertNil(prefix.reusableState(for: [9, 2, 3], decoder: decoder))
-        XCTAssertNil(prefix.reusableState(for: [1, 2, 3], decoder: makeDecoder()))
+        XCTAssertNil(prefix.reusableState(for: [90, 1, 2], promptTokenCount: 200, decoder: decoder))
+        XCTAssertNil(
+            prefix.reusableState(for: tokenIds[...], promptTokenCount: 200, decoder: makeDecoder()))
+    }
+
+    func testBothPartsOfTheSplitKeepTheMinimumLength() {
+        let decoder = makeDecoder()
+        let tokenIds = [Int32](0..<50)
+        let prefix = makePrefix(tokenIds, decoder: decoder)
+        func reused(shared: Int, promptTokenCount: Int) -> Int? {
+            prefix.reusableState(
+                for: tokenIds[..<shared] + [90], promptTokenCount: promptTokenCount, decoder: decoder
+            )?.tokenCount
+        }
+
+        XCTAssertNil(reused(shared: 31, promptTokenCount: 200))
+        XCTAssertEqual(reused(shared: 32, promptTokenCount: 200), 32)
+        // Short audio: reuse less, so that 32 tokens are left to compute.
+        XCTAssertEqual(reused(shared: 50, promptTokenCount: 82), 50)
+        XCTAssertEqual(reused(shared: 50, promptTokenCount: 70), 38)
+        XCTAssertNil(reused(shared: 50, promptTokenCount: 63))
     }
 
     func testPrefixDoesNotKeepTheDecoderAlive() {
