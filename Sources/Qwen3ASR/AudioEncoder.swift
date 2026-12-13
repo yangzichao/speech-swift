@@ -360,7 +360,10 @@ public class Qwen3AudioEncoder: Module {
     /// Input: [batch, mel_bins, time]
     /// Output: [time', output_dim] (no batch dim, matching Python)
     public func callAsFunction(_ melFeatures: MLXArray) -> MLXArray {
-        encode(melFeatures).embeddings
+        if conv2d1.weight.dtype == .float16 {
+            return encode(melFeatures.asType(.float16), preserveInputPrecision: true).embeddings
+        }
+        return encode(melFeatures).embeddings
     }
 
     /// Also exposes the normalized acoustic sequence before the text projection.

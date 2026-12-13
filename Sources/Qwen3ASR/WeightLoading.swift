@@ -50,6 +50,7 @@ public enum WeightLoader {
             // `update(parameters:)` above has adopted the tensors the
             // model actually needed.
         }
+        castAudioEncoderToFloat16(audioEncoder)
         print("Applied weights to audio encoder (\(audioEncoder.layers.count) layers, \(appliedTotal) tensors)")
     }
 
@@ -184,6 +185,11 @@ public enum WeightLoader {
     }
 
     // MARK: - Per-shard component application
+
+    private static func castAudioEncoderToFloat16(_ audioEncoder: Qwen3AudioEncoder) {
+        audioEncoder.apply { $0.dtype == .bfloat16 ? $0.asType(.float16) : $0 }
+        eval(audioEncoder)
+    }
 
     /// Apply every audio-encoder component slot against `weights`. Components
     /// whose tensors aren't present in this shard are no-ops (each
