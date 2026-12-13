@@ -360,7 +360,8 @@ public class Qwen3AudioEncoder: Module {
     /// Input: [batch, mel_bins, time]
     /// Output: [time', output_dim] (no batch dim, matching Python)
     public func callAsFunction(_ melFeatures: MLXArray) -> MLXArray {
-        let timeFrames = melFeatures.dim(2)
+        let encoderInput = conv2d1.weight.dtype == .float16 ? melFeatures.asType(.float16) : melFeatures
+        let timeFrames = encoderInput.dim(2)
         let chunkSize = config.nWindow * 2  // 100
 
         // Calculate number of chunks
@@ -385,7 +386,7 @@ public class Qwen3AudioEncoder: Module {
         for i in 0..<numChunks {
             let clen = chunkLengths[i]
             // Extract chunk from first (and only) batch item
-            let feat = melFeatures[0, 0..., pos..<(pos + clen)]  // [mel, clen]
+            let feat = encoderInput[0, 0..., pos..<(pos + clen)]  // [mel, clen]
             pos += clen
 
             // Pad if needed
@@ -433,6 +434,7 @@ public class Qwen3AudioEncoder: Module {
             posEmbed = cached
         } else {
             let computed = createSinusoidalPositionEmbeddings(seqLen: timeAfterConv, dModel: config.dModel)
+                .asType(x.dtype)
             cachedPosEmbeddings[timeAfterConv] = computed
             posEmbed = computed
         }
@@ -487,6 +489,7 @@ public class Qwen3AudioEncoder: Module {
 
         // Create block attention mask
         let attentionMask = createBlockAttentionMask(seqLen: totalTokens, cuSeqlens: cuSeqlens)
+            .asType(hiddenStates.dtype)
 
         // Add batch dimension for transformer: [1, totalTokens, 896]
         hiddenStates = hiddenStates.expandedDimensions(axis: 0)
