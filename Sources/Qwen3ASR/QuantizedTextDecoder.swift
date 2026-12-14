@@ -56,6 +56,27 @@ public class QuantizedTextAttention: Module {
     public func callAsFunction(
         _ hiddenStates: MLXArray,
         attentionMask: MLXArray? = nil,
+        kvCache: Qwen3DecoderKVCache
+    ) -> MLXArray {
+        let (batch, seqLen) = (hiddenStates.dim(0), hiddenStates.dim(1))
+        var queries = qNorm(qProj(hiddenStates).reshaped(batch, seqLen, numHeads, headDim))
+            .transposed(0, 2, 1, 3)
+        var keys = kNorm(kProj(hiddenStates).reshaped(batch, seqLen, numKVHeads, headDim))
+            .transposed(0, 2, 1, 3)
+        let values = vProj(hiddenStates).reshaped(batch, seqLen, numKVHeads, headDim)
+            .transposed(0, 2, 1, 3)
+        queries = rope(queries, offset: kvCache.offset)
+        keys = rope(keys, offset: kvCache.offset)
+        let (cachedKeys, cachedValues) = kvCache.update(keys: keys, values: values)
+        let merged = SDPA.attendAndMerge(
+            qHeads: queries, kHeads: cachedKeys, vHeads: cachedValues,
+            scale: scale, mask: attentionMask)
+        return oProj(merged)
+    }
+
+    public func callAsFunction(
+        _ hiddenStates: MLXArray,
+        attentionMask: MLXArray? = nil,
         cache: (MLXArray, MLXArray)? = nil
     ) -> (MLXArray, (MLXArray, MLXArray)) {
         let (batch, seqLen, _) = (hiddenStates.dim(0), hiddenStates.dim(1), hiddenStates.dim(2))
@@ -156,6 +177,16 @@ public class QuantizedTextDecoderLayer: Module {
     public func callAsFunction(
         _ hiddenStates: MLXArray,
         attentionMask: MLXArray? = nil,
+        kvCache: Qwen3DecoderKVCache
+    ) -> MLXArray {
+        let attended = hiddenStates
+            + selfAttn(inputLayerNorm(hiddenStates), attentionMask: attentionMask, kvCache: kvCache)
+        return attended + mlp(postAttentionLayerNorm(attended))
+    }
+
+    public func callAsFunction(
+        _ hiddenStates: MLXArray,
+        attentionMask: MLXArray? = nil,
         cache: (MLXArray, MLXArray)? = nil
     ) -> (MLXArray, (MLXArray, MLXArray)) {
         // Self attention with pre-norm
@@ -196,6 +227,30 @@ public class QuantizedTextModel: Module {
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
 
         super.init()
+    }
+
+    public func callAsFunction(
+        inputsEmbeds: MLXArray,
+        kvCaches: [Qwen3DecoderKVCache]
+    ) -> MLXArray {
+        let mask = inputsEmbeds.dim(1) == 1
+            ? nil
+            : Self.causalMask(
+                queryLength: inputsEmbeds.dim(1), cachedLength: kvCaches.first?.offset ?? 0,
+                dtype: inputsEmbeds.dtype)
+        var hiddenStates = inputsEmbeds
+        for (layer, kvCache) in zip(layers, kvCaches) {
+            hiddenStates = layer(hiddenStates, attentionMask: mask, kvCache: kvCache)
+        }
+        return norm(hiddenStates)
+    }
+
+    static func causalMask(queryLength: Int, cachedLength: Int, dtype: DType) -> MLXArray {
+        let rows = (MLXArray(0..<Int32(queryLength)) + Int32(cachedLength)).expandedDimensions(axis: 1)
+        let cols = MLXArray(0..<Int32(queryLength + cachedLength)).expandedDimensions(axis: 0)
+        return MLX.where(cols .> rows, MLXArray(Float(-1e9)), MLXArray(Float(0)))
+            .expandedDimensions(axes: [0, 1])
+            .asType(dtype)
     }
 
     /// Forward pass through text decoder

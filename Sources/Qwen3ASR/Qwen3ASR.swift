@@ -516,46 +516,45 @@ public class Qwen3ASRModel {
 
         inputEmbeds = concatenated([beforeAudio, audioEmbedsTyped, afterAudio], axis: 1)
 
-        // Initialize KV cache
-        var cache: [(MLXArray, MLXArray)]? = nil
+        var kvCaches = Qwen3DecoderKVCache.makeLayerCaches(count: textDecoder.config.numLayers)
         if let reused = decodingOptions.contextPrefix?.reusableState(
             textBeforeAudio: inputIds[..<audioStartIndex], tokenCountWithAudio: inputEmbeds.dim(1),
             decoder: textDecoder)
         {
-            cache = reused.layerCaches
+            kvCaches = reused.layerCaches.map { Qwen3DecoderKVCache(keys: $0.0, values: $0.1) }
             inputEmbeds = inputEmbeds[0..., reused.tokenCount..., 0...]
         }
 
         // First pass: process the full input embeddings
         try checkCancellation()
-        let (hiddenStates, newCache) = textDecoder(inputsEmbeds: inputEmbeds, cache: cache)
-        cache = newCache
+        let hiddenStates = textDecoder(inputsEmbeds: inputEmbeds, kvCaches: kvCaches)
 
         // Get logits from the last position using embedding as LM head (tied weights)
         let seqLen = hiddenStates.dim(1)
         let lastHidden = hiddenStates[0..., (seqLen-1)..<seqLen, 0...]
         let logits = textDecoder.embedTokens.asLinear(lastHidden)
 
-        // Greedy fast path uses a double-buffered asyncEval decode loop that
-        // overlaps the GPU forward pass for token N+1 with the host-side
-        // bookkeeping (EOS check + Swift array append) for token N. The
-        // legacy slow path stays on the per-token CPU sync because it pulls
-        // the full logits tensor to CPU for repetition / n-gram / temperature
-        // manipulation, which would defeat the overlap.
+        // Greedy decoding, with or without n-gram blocking, uses a
+        // double-buffered asyncEval loop that overlaps the GPU forward pass
+        // for token N+1 with the host-side bookkeeping for token N. When
+        // n-gram blocking bans the argmax, the loop picks again on the CPU
+        // and redoes the speculative step. Repetition penalty and temperature
+        // stay on the per-token slow path.
         let generatedTokens: [Int32]
-        if Self.isGreedyFastPath(decodingOptions) {
+        if Self.isGreedyFastPath(decodingOptions) || Self.isGreedyWithNgramBlocking(decodingOptions) {
             generatedTokens = try Self.generateGreedyAsyncEval(
                 textDecoder: textDecoder,
                 initialLogits: logits,
-                cache: cache!,
+                kvCaches: kvCaches,
                 maxTokens: maxTokens,
+                options: decodingOptions,
                 checkCancellation: checkCancellation
             )
         } else {
             generatedTokens = try Self.generateSlow(
                 textDecoder: textDecoder,
                 initialLogits: logits,
-                cache: cache!,
+                kvCaches: kvCaches,
                 maxTokens: maxTokens,
                 options: decodingOptions,
                 checkCancellation: checkCancellation
@@ -577,12 +576,17 @@ public class Qwen3ASRModel {
     }
 
     /// Greedy with default options: temperature 0, no repetition penalty,
-    /// no n-gram blocking. The double-buffered asyncEval loop only kicks
-    /// in for this configuration so we can guarantee bit-identical token
-    /// sequences vs. the legacy `argMax(...).item()` decoder.
+    /// no n-gram blocking. Batched decoding only takes its fast path for
+    /// this configuration.
     static func isGreedyFastPath(_ options: Qwen3DecodingOptions) -> Bool {
         return options.repetitionPenalty == 1.0
             && options.noRepeatNgramSize == 0
+            && options.temperature == 0.0
+    }
+
+    static func isGreedyWithNgramBlocking(_ options: Qwen3DecodingOptions) -> Bool {
+        options.repetitionPenalty == 1.0
+            && options.noRepeatNgramSize > 0
             && options.temperature == 0.0
     }
 
@@ -654,79 +658,64 @@ public class Qwen3ASRModel {
     static func generateGreedyAsyncEval(
         textDecoder: QuantizedTextModel,
         initialLogits: MLXArray,
-        cache initialCache: [(MLXArray, MLXArray)],
+        kvCaches: [Qwen3DecoderKVCache],
         maxTokens: Int,
+        options: Qwen3DecodingOptions = Qwen3DecodingOptions(),
         checkCancellation: () throws -> Void
     ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
         guard maxTokens > 0 else { return generatedTokens }
         try checkCancellation()
 
-        // Stage 0: argmax of the prefill's last logits. Stays lazy until
-        // the first `.item()` below.
-        //
-        // Cast to int32 explicitly: MLX's `argmax` returns uint32, but the
-        // legacy loop fed `embedTokens` an int32 tensor (built from a Swift
-        // `Int32`). Quantized embedding lookup observably dispatches
-        // differently on uint32 vs. int32, producing tokens that diverge
-        // from the legacy path on a small fraction of inputs. Casting here
-        // restores exact dtype parity, so greedy stays token-for-token
-        // identical to the pre-optimisation decoder.
-        var nextTokenArr = argMax(initialLogits, axis: -1).squeezed().asType(.int32)
-        var cache = initialCache
-        // Kick off the GPU on the first token (and the prefill cache that
-        // step 1's graph will read from).
-        asyncEval(nextTokenArr, cache)
-
         let eosToken = Int32(Qwen3ASRTokens.eosTokenId)
+        var current = GreedyDecodeStep(logits: initialLogits)
+        asyncEval([current.token] + kvCaches.flatMap(\.arrays))
 
         for step in 0..<maxTokens {
-            // Stage N+1's graph BEFORE syncing N. embedTokens expects a
-            // [batch, seq] int32 tensor; nextTokenArr is 0-D so we expand
-            // twice to [1, 1].
-            //
-            // Skip the speculative graph build on the LAST iteration —
-            // we'd never consume it, and on tiny `maxTokens` the saved
-            // GPU/host work matters.
-            var nextTokenArrN1: MLXArray? = nil
-            var cacheN1: [(MLXArray, MLXArray)]? = nil
-            if step + 1 < maxTokens {
+            let hasNextStep = step + 1 < maxTokens
+            var next: GreedyDecodeStep?
+            if hasNextStep {
                 try checkCancellation()
-                let nextEmbed = textDecoder.embedTokens(
-                    nextTokenArr.expandedDimensions(axis: 0).expandedDimensions(axis: 0)
-                )
-                let (hiddenN1, newCacheN1) = textDecoder(inputsEmbeds: nextEmbed, cache: cache)
-                let lastHiddenN1 = hiddenN1[0..., (-1)..., .ellipsis]
-                let logitsN1 = textDecoder.embedTokens.asLinear(lastHiddenN1)
-                let argN1 = argMax(logitsN1, axis: -1).squeezed().asType(.int32)
-                // Kick GPU on N+1 (chains after the asyncEval that is
-                // still computing N).
-                asyncEval(argN1, newCacheN1)
-                nextTokenArrN1 = argN1
-                cacheN1 = newCacheN1
+                next = decodeStep(textDecoder: textDecoder, token: current.token, kvCaches: kvCaches)
             }
-
-            // Now sync N. By the time we reach `.item()` the GPU has
-            // very likely finished N already, and the cost of this call
-            // shrinks to a host-side memcpy of one int32 — which itself
-            // overlaps with the in-flight N+1 forward pass.
-            let nextToken = nextTokenArr.item(Int32.self)
-            // Match the legacy loop semantics exactly: append the token
-            // first, *then* break on EOS. The legacy loop emitted EOS
-            // into `generatedTokens` whenever EOS was the most recent
-            // pick, so greedy stays bit-identical.
-            generatedTokens.append(nextToken)
-            if nextToken == eosToken { break }
-
-            guard let advancedCache = cacheN1, let advancedToken = nextTokenArrN1 else {
-                // Final iteration without speculative work — nothing to
-                // advance to; the loop will exit naturally next.
-                break
+            var token = current.token.item(Int32.self)
+            if options.noRepeatNgramSize > 0,
+               noRepeatNgramBannedTokens(after: generatedTokens, ngramSize: options.noRepeatNgramSize)
+                .contains(token) {
+                token = pickNextToken(logits: current.logits, generatedSoFar: generatedTokens, options: options)
+                if hasNextStep {
+                    kvCaches.forEach { $0.trim(1) }
+                    next = decodeStep(textDecoder: textDecoder, token: MLXArray([token]), kvCaches: kvCaches)
+                }
             }
-            cache = advancedCache
-            nextTokenArr = advancedToken
+            generatedTokens.append(token)
+            if token == eosToken { break }
+            guard let next else { break }
+            current = next
         }
         return generatedTokens
+    }
+
+    struct GreedyDecodeStep {
+        let logits: MLXArray
+        let token: MLXArray
+
+        init(logits: MLXArray) {
+            self.logits = logits
+            self.token = argMax(logits, axis: -1).squeezed().asType(.int32)
+        }
+    }
+
+    static func decodeStep(
+        textDecoder: QuantizedTextModel,
+        token: MLXArray,
+        kvCaches: [Qwen3DecoderKVCache]
+    ) -> GreedyDecodeStep {
+        let tokenEmbeds = textDecoder.embedTokens(token.reshaped(1, 1))
+        let hiddenStates = textDecoder(inputsEmbeds: tokenEmbeds, kvCaches: kvCaches)
+        let step = GreedyDecodeStep(logits: textDecoder.embedTokens.asLinear(hiddenStates[0..., (-1)..., .ellipsis]))
+        asyncEval([step.token] + kvCaches.flatMap(\.arrays))
+        return step
     }
 
     // MARK: - Batched Greedy Decode
@@ -1052,14 +1041,13 @@ public class Qwen3ASRModel {
     static func generateSlow(
         textDecoder: QuantizedTextModel,
         initialLogits: MLXArray,
-        cache initialCache: [(MLXArray, MLXArray)],
+        kvCaches: [Qwen3DecoderKVCache],
         maxTokens: Int,
         options: Qwen3DecodingOptions,
         checkCancellation: () throws -> Void
     ) rethrows -> [Int32] {
         var generatedTokens: [Int32] = []
         guard maxTokens > 0 else { return generatedTokens }
-        var cache: [(MLXArray, MLXArray)]? = initialCache
 
         // Cooperative cancellation: one checkpoint before each token's
         // decoder work — here for token 0 (this pick forces the prefill),
@@ -1080,8 +1068,7 @@ public class Qwen3ASRModel {
             let tokenEmbeds = textDecoder.embedTokens(
                 MLXArray([nextToken]).expandedDimensions(axis: 0)
             )
-            let (hiddenStates, newCache) = textDecoder(inputsEmbeds: tokenEmbeds, cache: cache)
-            cache = newCache
+            let hiddenStates = textDecoder(inputsEmbeds: tokenEmbeds, kvCaches: kvCaches)
 
             let lastHiddenNext = hiddenStates[0..., (-1)..., .ellipsis]
             let logits = textDecoder.embedTokens.asLinear(lastHiddenNext)
@@ -1096,6 +1083,24 @@ public class Qwen3ASRModel {
     }
 
     // MARK: - Decoder knobs
+
+    static func noRepeatNgramBannedTokens(after generated: [Int32], ngramSize: Int) -> Set<Int32> {
+        guard ngramSize > 0, generated.count >= ngramSize else { return [] }
+        let prefixLength = ngramSize - 1
+        let prefixStart = generated.count - prefixLength
+        var banned: Set<Int32> = []
+        for start in 0...(generated.count - ngramSize) {
+            var matchesPrefix = true
+            for offset in 0..<prefixLength where generated[start + offset] != generated[prefixStart + offset] {
+                matchesPrefix = false
+                break
+            }
+            if matchesPrefix {
+                banned.insert(generated[start + prefixLength])
+            }
+        }
+        return banned
+    }
 
     /// Pick the next token from a logits tensor, applying repetition
     /// penalty, no-repeat n-gram masking, and optional temperature sampling.
@@ -1144,21 +1149,11 @@ public class Qwen3ASRModel {
 
         // No-repeat-ngram: any next token whose emission would form a
         // repeated n-gram of size N gets pushed to -infinity.
-        let n = options.noRepeatNgramSize
-        if n > 0 && generatedSoFar.count >= n - 1 {
-            let lastPrefix = Array(generatedSoFar.suffix(n - 1))
-            // Walk every position where `lastPrefix` already appeared —
-            // the token that followed it becomes forbidden as the NEXT
-            // token now.
-            if generatedSoFar.count >= n {
-                for i in 0...(generatedSoFar.count - n) {
-                    let window = Array(generatedSoFar[i..<(i + n - 1)])
-                    guard window == lastPrefix else { continue }
-                    let forbidden = Int(generatedSoFar[i + n - 1])
-                    if forbidden >= 0 && forbidden < vocabSize {
-                        scores[forbidden] = -.infinity
-                    }
-                }
+        for forbiddenToken in noRepeatNgramBannedTokens(
+            after: generatedSoFar, ngramSize: options.noRepeatNgramSize) {
+            let forbidden = Int(forbiddenToken)
+            if forbidden >= 0 && forbidden < vocabSize {
+                scores[forbidden] = -.infinity
             }
         }
 

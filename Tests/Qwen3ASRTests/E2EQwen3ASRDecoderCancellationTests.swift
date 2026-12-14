@@ -29,13 +29,13 @@ final class E2EQwen3ASRDecoderCancellationTests: XCTestCase {
         let (decoder, logits) = makeDecoder()
         if slow {
             return try Qwen3ASRModel.generateSlow(
-                textDecoder: decoder, initialLogits: logits, cache: [],
+                textDecoder: decoder, initialLogits: logits, kvCaches: [],
                 maxTokens: maxTokens,
                 options: Qwen3DecodingOptions(noRepeatNgramSize: 3),
                 checkCancellation: checkCancellation)
         }
         return try Qwen3ASRModel.generateGreedyAsyncEval(
-            textDecoder: decoder, initialLogits: logits, cache: [],
+            textDecoder: decoder, initialLogits: logits, kvCaches: [],
             maxTokens: maxTokens, checkCancellation: checkCancellation)
     }
 
