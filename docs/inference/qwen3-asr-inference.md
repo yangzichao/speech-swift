@@ -53,6 +53,23 @@ The exact transform corrects the previous 512-point zero-padding and power-scali
 - Sinusoidal position embeddings cached by sequence length
 - Block attention mask via MLXArray broadcast (`blockIds .== blockIds^T`)
 
+### Reusing audio during repeated transcription
+
+For partial and final transcriptions of a growing utterance, create one
+`Qwen3AudioWindowCache()` per utterance and pass it to
+`model.transcribe(audio:sampleRate:options:audioWindowCache:)`. Supply the full
+waveform on every call. Use the cache serially with fixed weights and discard
+it when the utterance ends. Ordinary transcription keeps no audio state.
+
+The cache retains the first complete attention window (800 mel frames, 8 s,
+104 audio tokens). Later calls recompute the full spectrogram and compare
+that window after normalization. A louder tail can change the clipping floor
+even when all earlier samples are unchanged. A mismatch or a different encoder
+triggers a full pass. Reuse is limited to 8–17 s inputs and stops across
+the 12 s projection boundary to preserve the Metal reduction order.
+On a hit the encoder processes only the remaining frames,
+including any trailing silence. Prompt processing and text generation are unchanged.
+
 ## Stage 3: Text Generation (QuantizedTextDecoder.swift)
 
 28-layer quantized Qwen3 decoder with GQA and RoPE.
