@@ -145,6 +145,10 @@ public class AudioEncoderLayer: Module {
     }
 
     public func callAsFunction(_ x: MLXArray, attentionMask: MLXArray? = nil) -> MLXArray {
+        apply(x, attentionMask: attentionMask, isTail: false)
+    }
+
+    func apply(_ x: MLXArray, attentionMask: MLXArray?, isTail: Bool) -> MLXArray {
         // Self attention with residual
         var residual = x
         var hidden = selfAttnLayerNorm(x)
@@ -156,7 +160,14 @@ public class AudioEncoderLayer: Module {
         hidden = finalLayerNorm(hidden)
         hidden = fc1(hidden)
         hidden = gelu(hidden)
-        hidden = fc2(hidden)
+        let minimumRows = AudioWindowProjection.minimumProjectionRows
+        if isTail && hidden.dim(1) < minimumRows {
+            let count = hidden.dim(1)
+            let zeros = MLXArray.zeros([1, minimumRows - count, hidden.dim(2)], dtype: hidden.dtype)
+            hidden = fc2(concatenated([hidden, zeros], axis: 1))[0..., 0..<count, 0...]
+        } else {
+            hidden = fc2(hidden)
+        }
         hidden = residual + hidden
 
         return hidden
@@ -284,7 +295,7 @@ public class Qwen3AudioEncoder: Module {
 
     /// Calculate output length from input length using the chunking formula
     /// This matches the Python _get_feat_extract_output_lengths function
-    private func getOutputLength(_ inputLength: Int) -> Int {
+    func getOutputLength(_ inputLength: Int) -> Int {
         let chunkSize = config.nWindow * 2  // 100
         let remainder = inputLength % chunkSize
 
@@ -360,6 +371,10 @@ public class Qwen3AudioEncoder: Module {
     /// Input: [batch, mel_bins, time]
     /// Output: [time', output_dim] (no batch dim, matching Python)
     public func callAsFunction(_ melFeatures: MLXArray) -> MLXArray {
+        encode(melFeatures, followsFullWindow: false)
+    }
+
+    func encode(_ melFeatures: MLXArray, followsFullWindow: Bool) -> MLXArray {
         let timeFrames = melFeatures.dim(2)
         let chunkSize = config.nWindow * 2  // 100
 
@@ -377,7 +392,9 @@ public class Qwen3AudioEncoder: Module {
             }
         }
 
-        let maxChunkLen = chunkLengths.max() ?? chunkSize
+        // A short suffix would otherwise lose the padding it had when batched
+        // with the full chunks. Convolution biases make that padding observable.
+        let maxChunkLen = followsFullWindow ? chunkSize : (chunkLengths.max() ?? chunkSize)
 
         // Extract and pad chunks - stack as batch dimension for parallel processing
         var paddedChunks: [MLXArray] = []
@@ -424,7 +441,14 @@ public class Qwen3AudioEncoder: Module {
         x = x.reshaped(numChunksBatch, timeAfterConv, channels * freq)  // [numChunks, time, 7680]
 
         // Project through conv_out (7680 -> 896)
-        x = convOut(x)
+        // Preserve convOut's reduction shape without running the CNN over the prefix.
+        if followsFullWindow {
+            let precedingChunks = config.nWindowInfer / chunkSize
+            let zeros = MLXArray.zeros([precedingChunks, timeAfterConv, channels * freq], dtype: x.dtype)
+            x = convOut(concatenated([zeros, x], axis: 0))[precedingChunks..., 0..., 0...]
+        } else {
+            x = convOut(x)
+        }
 
         // Add sinusoidal position embeddings - same for each chunk!
         // Cache to avoid recomputing for the same sequence length
@@ -458,6 +482,11 @@ public class Qwen3AudioEncoder: Module {
 
         // Concatenate all valid hidden states: [totalTokens, 896]
         var hiddenStates = concatenated(hiddenList, axis: 0)
+        let attentionPadding = followsFullWindow ? AudioWindowProjection.attentionPadding : 0
+        if attentionPadding > 0 {
+            let zeros = MLXArray.zeros([attentionPadding, config.dModel], dtype: hiddenStates.dtype)
+            hiddenStates = concatenated([zeros, hiddenStates], axis: 0)
+        }
         let totalTokens = hiddenStates.dim(0)
 
         // Build cumulative sequence lengths for block attention mask
@@ -467,7 +496,7 @@ public class Qwen3AudioEncoder: Module {
         let totalCnnLen = getOutputLength(timeFrames)  // 260
 
         // Build chunk lengths for windowed attention (NOT starting with 0)
-        var cuChunkLens = [Int]()
+        var cuChunkLens = attentionPadding > 0 ? [attentionPadding] : []
         let numFullWindows = totalCnnLen / windowAfterCnn
         for _ in 0..<numFullWindows {
             cuChunkLens.append(windowAfterCnn)
@@ -493,7 +522,7 @@ public class Qwen3AudioEncoder: Module {
 
         // Apply transformer layers with attention mask
         for layer in layers {
-            hiddenStates = layer(hiddenStates, attentionMask: attentionMask)
+            hiddenStates = layer.apply(hiddenStates, attentionMask: attentionMask, isTail: followsFullWindow)
         }
 
         // Remove batch dimension: [totalTokens, 896]
@@ -507,6 +536,8 @@ public class Qwen3AudioEncoder: Module {
         hiddenStates = gelu(hiddenStates)
         hiddenStates = proj2(hiddenStates)
 
-        return hiddenStates
+        // Keep the padding through the projection so a one-token tail
+        // still uses matrix multiplication instead of the vector kernel.
+        return attentionPadding == 0 ? hiddenStates : hiddenStates[attentionPadding..., 0...]
     }
 }

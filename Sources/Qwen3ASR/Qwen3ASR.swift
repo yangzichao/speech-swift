@@ -280,6 +280,19 @@ public class Qwen3ASRModel {
             checkCancellation: {})
     }
 
+    /// Transcribe successive revisions of one utterance with a caller-owned
+    /// cache. Pass the entire audio each time, including any final padding.
+    public func transcribe(
+        audio: [Float],
+        sampleRate: Int = 16000,
+        options: Qwen3DecodingOptions,
+        audioWindowCache: Qwen3AudioWindowCache
+    ) -> String {
+        transcribe(
+            audio: audio, sampleRate: sampleRate, options: options,
+            audioWindowCache: audioWindowCache, checkCancellation: {})
+    }
+
     /// Throwing entry point that validates model readiness and cooperatively
     /// observes cancellation using the native cancellation-aware decoder.
     public func transcribeThrowing(
@@ -327,6 +340,7 @@ public class Qwen3ASRModel {
         audio: [Float],
         sampleRate: Int,
         options: Qwen3DecodingOptions,
+        audioWindowCache: Qwen3AudioWindowCache? = nil,
         checkCancellation: () throws -> Void
     ) rethrows -> String {
         try checkCancellation()
@@ -337,8 +351,8 @@ public class Qwen3ASRModel {
 
         let melFeatures = featureExtractor.process(audio, sampleRate: sampleRate)
         try checkCancellation()
-        let batchedFeatures = melFeatures.expandedDimensions(axis: 0)
-        var audioEmbeds = audioEncoder(batchedFeatures)
+        var audioEmbeds = audioWindowCache?.encode(melFeatures, with: audioEncoder)
+            ?? audioEncoder(melFeatures.expandedDimensions(axis: 0))
         audioEmbeds = audioEmbeds.expandedDimensions(axis: 0)
         guard let textDecoder = textDecoder else {
             let shape = audioEmbeds.shape
